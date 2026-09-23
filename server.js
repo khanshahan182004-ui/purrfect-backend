@@ -26,6 +26,16 @@ return cb(new Error("Only image files are allowed"));
 cb(null, true);
 }
 });
+const chatUpload = multer({
+storage: multer.diskStorage({
+destination: (_req, _file, cb) => cb(null, uploadsDir),
+filename: (_req, file, cb) => {
+const ext = path.extname(file.originalname || "").toLowerCase() || ".bin";
+cb(null, `chat_${Date.now()}_${Math.random().toString(36).slice(2, 10)}${ext}`);
+}
+}),
+limits: { fileSize: 5 * 1024 * 1024 }
+});
 // =====================================================
 // NOTIFICATIONS SETUP + HELPER
 // =====================================================
@@ -65,6 +75,44 @@ console.error("Presence schema setup error:", error);
 }
 }
 const PRESENCE_ONLINE_WINDOW_SECONDS = 90;
+async function ensureCommunicationSchema() {
+try {
+await pool.query(`
+CREATE TABLE IF NOT EXISTS chat_blocks (
+id SERIAL PRIMARY KEY,
+blocker_cat_id INTEGER NOT NULL REFERENCES cat_profiles(id) ON DELETE CASCADE,
+blocked_cat_id INTEGER NOT NULL REFERENCES cat_profiles(id) ON DELETE CASCADE,
+created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+UNIQUE (blocker_cat_id, blocked_cat_id),
+CHECK (blocker_cat_id <> blocked_cat_id)
+)
+`);
+await pool.query(`
+CREATE TABLE IF NOT EXISTS chat_reports (
+id SERIAL PRIMARY KEY,
+reporter_cat_id INTEGER NOT NULL REFERENCES cat_profiles(id) ON DELETE CASCADE,
+reported_cat_id INTEGER NOT NULL REFERENCES cat_profiles(id) ON DELETE CASCADE,
+reason TEXT NOT NULL,
+created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+CHECK (reporter_cat_id <> reported_cat_id)
+)
+`);
+await pool.query(`
+CREATE TABLE IF NOT EXISTS phone_requests (
+id SERIAL PRIMARY KEY,
+requester_cat_id INTEGER NOT NULL REFERENCES cat_profiles(id) ON DELETE CASCADE,
+requested_cat_id INTEGER NOT NULL REFERENCES cat_profiles(id) ON DELETE CASCADE,
+created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+status VARCHAR(20) NOT NULL DEFAULT 'pending',
+UNIQUE (requester_cat_id, requested_cat_id)
+)
+`);
+await pool.query(`CREATE INDEX IF NOT EXISTS idx_chat_blocks_blocker ON chat_blocks(blocker_cat_id, blocked_cat_id)`);
+await pool.query(`CREATE INDEX IF NOT EXISTS idx_chat_reports_reported ON chat_reports(reported_cat_id, created_at DESC)`);
+} catch (error) {
+console.error("Communication schema setup error:", error);
+}
+}
 async function createNotification({
 catId,
 type,
@@ -289,13 +337,16 @@ message: "Reference cat not found"
 });
 }
 referenceCat = referenceResult.rows[0];
+// A missing reference location must not block Discover.
 if (
 referenceCat.latitude === null ||
 referenceCat.longitude === null
 ) {
-return res.status(400).json({
-message: "Reference cat location is not available"
-});
+referenceCat = {
+...referenceCat,
+latitude: null,
+longitude: null
+};
 }
 }
 // ==========================================
@@ -716,108 +767,59 @@ error: error.message
 // GET CAT MATCHES
 // =====================================================
 app.get("/api/cats/:id/matches", async (req, res) => {
-    try {
-        const { id } = req.params;
-
-        const result = await pool.query(
-            `
-            SELECT
-                m.id AS match_id,
-                m.created_at AS matched_at,
-
-                CASE
-                    WHEN m.cat1_id = $1 THEN m.cat2_id
-                    ELSE m.cat1_id
-                END AS matched_cat_id,
-
-                cp.name,
-                cp.age,
-                cp.breed,
-                cp.gender,
-                cp.bio,
-                cp.last_seen,
-
-                (cp.last_seen IS NOT NULL
-                    AND cp.last_seen >= NOW() - ($2 * INTERVAL '1 second')) AS online,
-
-                CASE
-                    WHEN cp.last_seen IS NULL THEN 'Last seen unavailable'
-                    WHEN cp.last_seen >= NOW() - ($2 * INTERVAL '1 second') THEN 'Online'
-                    WHEN NOW() - cp.last_seen < INTERVAL '1 minute'
-                        THEN 'Last seen just now'
-                    WHEN NOW() - cp.last_seen < INTERVAL '1 hour'
-                        THEN 'Last seen ' ||
-                             FLOOR(EXTRACT(EPOCH FROM (NOW() - cp.last_seen))/60)::int ||
-                             ' min ago'
-                    WHEN NOW() - cp.last_seen < INTERVAL '1 day'
-                        THEN 'Last seen ' ||
-                             FLOOR(EXTRACT(EPOCH FROM (NOW() - cp.last_seen))/3600)::int ||
-                             ' hr ago'
-                    ELSE 'Last seen ' ||
-                         TO_CHAR(cp.last_seen AT TIME ZONE 'UTC', 'DD Mon YYYY, HH24:MI')
-                END AS last_seen_label,
-
-                EXISTS (
-                    SELECT 1
-                    FROM cat_likes cl
-                    WHERE cl.liker_cat_id = CASE
-                        WHEN m.cat1_id = $1 THEN m.cat2_id
-                        ELSE m.cat1_id
-                    END
-                    AND cl.liked_cat_id = $1
-                ) AS liked_you,
-
-                (m.created_at >= NOW() - INTERVAL '24 hours') AS is_new_match,
-
-                CASE
-                    WHEN cp.latitude IS NOT NULL
-                     AND cp.longitude IS NOT NULL
-                     AND me.latitude IS NOT NULL
-                     AND me.longitude IS NOT NULL
-                    THEN (
-                        6371 * ACOS(
-                            COS(RADIANS(me.latitude))
-                            * COS(RADIANS(cp.latitude))
-                            * COS(RADIANS(cp.longitude) - RADIANS(me.longitude))
-                            + SIN(RADIANS(me.latitude))
-                            * SIN(RADIANS(cp.latitude))
-                        )
-                    )
-                    ELSE NULL
-                END AS distance_km
-
-            FROM matches m
-
-            JOIN cat_profiles cp
-                ON cp.id = CASE
-                    WHEN m.cat1_id = $1 THEN m.cat2_id
-                    ELSE m.cat1_id
-                END
-
-            JOIN cat_profiles me
-                ON me.id = $1
-
-            WHERE m.cat1_id = $1
-               OR m.cat2_id = $1
-
-            ORDER BY m.created_at DESC
-            `,
-            [id, PRESENCE_ONLINE_WINDOW_SECONDS]
-        );
-
-        res.json({
-            message: "Matches fetched successfully",
-            matches: result.rows
-        });
-
-    } catch (error) {
-        console.error("Matches error:", error);
-
-        res.status(500).json({
-            message: "Failed to fetch matches",
-            error: error.message
-        });
-    }
+try {
+const { id } = req.params;
+const result = await pool.query(
+`
+SELECT
+m.id AS match_id,
+CASE
+WHEN m.cat1_id = $1
+THEN m.cat2_id
+ELSE m.cat1_id
+END AS matched_cat_id,
+cp.name,
+cp.age,
+cp.breed,
+cp.gender,
+cp.bio,
+cp.last_seen,
+(cp.last_seen IS NOT NULL AND cp.last_seen >= NOW() - ($2 * INTERVAL '1 second')) AS online,
+CASE
+WHEN cp.last_seen IS NULL THEN 'Last seen unavailable'
+WHEN cp.last_seen >= NOW() - ($2 * INTERVAL '1 second') THEN 'Online'
+WHEN NOW() - cp.last_seen < INTERVAL '1 minute' THEN 'Last seen just now'
+WHEN NOW() - cp.last_seen < INTERVAL '1 hour' THEN 'Last seen ' || FLOOR(EXTRACT(EPOCH FROM (NOW() - cp.last_seen)) / 60)::int || '
+min ago'
+WHEN NOW() - cp.last_seen < INTERVAL '1 day' THEN 'Last seen ' || FLOOR(EXTRACT(EPOCH FROM (NOW() - cp.last_seen)) / 3600)::int || '
+hr ago'
+ELSE 'Last seen ' || TO_CHAR(cp.last_seen AT TIME ZONE 'UTC', 'dd Mon yyyy, HH24:MI')
+END AS last_seen_label
+FROM matches m
+JOIN cat_profiles cp
+ON cp.id = CASE
+WHEN m.cat1_id = $1
+THEN m.cat2_id
+ELSE m.cat1_id
+END
+WHERE
+m.cat1_id = $1
+OR m.cat2_id = $1
+ORDER BY m.id DESC
+`,
+[id, PRESENCE_ONLINE_WINDOW_SECONDS]
+);
+res.json({
+message: "Matches fetched successfully",
+matches: result.rows
+});
+} catch (error) {
+console.error("Matches error:", error);
+res.status(500).json({
+message: "Failed to fetch matches",
+error: error.message
+});
+}
 });
 // =====================================================
 // UPDATE CAT LOCATION
@@ -974,6 +976,42 @@ error: error.message
 }
 );
 // =====================================================
+// CHAT FILE UPLOAD
+// =====================================================
+app.post("/api/matches/:matchId/files", chatUpload.single("file"), async (req, res) => {
+try {
+const matchId = Number(req.params.matchId);
+const senderCatId = Number(req.body.sender_cat_id);
+if (!Number.isInteger(matchId) || matchId <= 0 || !Number.isInteger(senderCatId) || senderCatId <= 0) {
+return res.status(400).json({ message: "Valid match ID and sender cat ID are required" });
+}
+const matchCheck = await pool.query(
+`SELECT id FROM matches WHERE id = $1 AND (cat1_id = $2 OR cat2_id = $2)`,
+[matchId, senderCatId]
+);
+if (matchCheck.rows.length === 0) {
+if (req.file?.path) fs.unlink(req.file.path, () => {});
+return res.status(403).json({ message: "You are not part of this match" });
+}
+if (!req.file) {
+return res.status(400).json({ message: "File is required" });
+}
+res.status(201).json({
+message: "File uploaded successfully",
+file: {
+name: req.file.originalname,
+mime_type: req.file.mimetype,
+size: req.file.size,
+url: `/uploads/${req.file.filename}`
+}
+});
+} catch (error) {
+console.error("Chat file upload error:", error);
+if (req.file?.path) fs.unlink(req.file.path, () => {});
+res.status(500).json({ message: "Failed to upload chat file", error: error.message });
+}
+});
+// =====================================================
 // SEND MESSAGE
 // =====================================================
 app.post(
@@ -1017,6 +1055,14 @@ AND ((cat1_id = $2 AND cat2_id = $3) OR (cat1_id = $3 AND cat2_id = $2))
 );
 if (matchCheck.rows.length === 0) {
 return res.status(403).json({ message: "These cats are not part of this match" });
+}
+const blockCheck = await pool.query(
+`SELECT id FROM chat_blocks WHERE (blocker_cat_id = $1 AND blocked_cat_id = $2) OR (blocker_cat_id = $2 AND blocked_cat_id = $1) LIMIT
+1`,
+[senderId, receiverId]
+);
+if (blockCheck.rows.length > 0) {
+return res.status(403).json({ message: "Messaging is unavailable because one of these users is blocked" });
 }
 const result = await pool.query(
 `
@@ -1191,6 +1237,81 @@ error: error.message
 }
 );
 // =====================================================
+// REQUEST PHONE NUMBER
+// =====================================================
+app.post("/api/cats/:catId/phone-request", async (req, res) => {
+try {
+const requesterCatId = Number(req.params.catId);
+const requestedCatId = Number(req.body.requested_cat_id);
+if (!Number.isInteger(requesterCatId) || requesterCatId <= 0 || !Number.isInteger(requestedCatId) || requestedCatId <= 0 ||
+requesterCatId === requestedCatId) {
+return res.status(400).json({ message: "Invalid phone request" });
+}
+const result = await pool.query(
+`INSERT INTO phone_requests (requester_cat_id, requested_cat_id) VALUES ($1, $2) ON CONFLICT (requester_cat_id, requested_cat_id) DO
+UPDATE SET status = 'pending', created_at = CURRENT_TIMESTAMP RETURNING *`,
+[requesterCatId, requestedCatId]
+);
+const requester = await pool.query(`SELECT name FROM cat_profiles WHERE id = $1`, [requesterCatId]);
+const requesterName = requester.rows[0]?.name || "A cat";
+await createNotification({
+catId: requestedCatId,
+type: "phone_request",
+title: "Phone number request",
+message: `${requesterName} requested your phone number.`,
+relatedCatId: requesterCatId
+});
+res.status(201).json({ message: "Phone number request sent", request: result.rows[0] });
+} catch (error) {
+console.error("Phone request error:", error);
+res.status(500).json({ message: "Failed to request phone number", error: error.message });
+}
+});
+// =====================================================
+// REPORT USER
+// =====================================================
+app.post("/api/cats/:catId/report", async (req, res) => {
+try {
+const reporterCatId = Number(req.params.catId);
+const reportedCatId = Number(req.body.reported_cat_id);
+const reason = typeof req.body.reason === "string" ? req.body.reason.trim() : "";
+if (!Number.isInteger(reporterCatId) || reporterCatId <= 0 || !Number.isInteger(reportedCatId) || reportedCatId <= 0 || reporterCatId
+=== reportedCatId || !reason) {
+return res.status(400).json({ message: "Reporter, reported user and reason are required" });
+}
+const result = await pool.query(
+`INSERT INTO chat_reports (reporter_cat_id, reported_cat_id, reason) VALUES ($1, $2, $3) RETURNING id, created_at`,
+[reporterCatId, reportedCatId, reason]
+);
+res.status(201).json({ message: "User reported successfully", report: result.rows[0] });
+} catch (error) {
+console.error("Report user error:", error);
+res.status(500).json({ message: "Failed to report user", error: error.message });
+}
+});
+// =====================================================
+// BLOCK USER
+// =====================================================
+app.post("/api/cats/:catId/block", async (req, res) => {
+try {
+const blockerCatId = Number(req.params.catId);
+const blockedCatId = Number(req.body.blocked_cat_id);
+if (!Number.isInteger(blockerCatId) || blockerCatId <= 0 || !Number.isInteger(blockedCatId) || blockedCatId <= 0 || blockerCatId ===
+blockedCatId) {
+return res.status(400).json({ message: "Invalid block request" });
+}
+const result = await pool.query(
+`INSERT INTO chat_blocks (blocker_cat_id, blocked_cat_id) VALUES ($1, $2) ON CONFLICT (blocker_cat_id, blocked_cat_id) DO NOTHING
+RETURNING id`,
+[blockerCatId, blockedCatId]
+);
+res.status(201).json({ message: "User blocked successfully", blocked: true, already_blocked: result.rows.length === 0 });
+} catch (error) {
+console.error("Block user error:", error);
+res.status(500).json({ message: "Failed to block user", error: error.message });
+}
+});
+// =====================================================
 // CHAT LIST
 // LAST MESSAGE + UNREAD COUNT
 // =====================================================
@@ -1262,8 +1383,12 @@ AND is_read = false
 ) unread
 ON true
 WHERE
-m.cat1_id = $1
-OR m.cat2_id = $1
+(m.cat1_id = $1 OR m.cat2_id = $1)
+AND NOT EXISTS (
+SELECT 1 FROM chat_blocks cb
+WHERE (cb.blocker_cat_id = $1 AND cb.blocked_cat_id = cp.id)
+OR (cb.blocker_cat_id = cp.id AND cb.blocked_cat_id = $1)
+)
 ORDER BY
 last_msg.created_at DESC NULLS LAST,
 m.id DESC
@@ -1484,9 +1609,379 @@ label: "100 km"
 });
 });
 // =====================================================
+// ADOPTION SYSTEM
+// Uses the existing PostgreSQL tables created separately.
+// No adoption table/schema creation is performed here.
+// =====================================================
+app.get("/api/adoptions", async (req, res) => {
+try {
+const catId = req.query.cat_id !== undefined ? Number(req.query.cat_id) : null;
+const maxDistance = req.query.max_distance !== undefined ? Number(req.query.max_distance) : null;
+const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+if (catId !== null && (!Number.isInteger(catId) || catId <= 0)) {
+return res.status(400).json({ message: "Invalid cat_id" });
+}
+if (maxDistance !== null && (!Number.isFinite(maxDistance) || maxDistance < 0)) {
+return res.status(400).json({ message: "max_distance must be a valid non-negative number" });
+}
+let referenceCat = null;
+if (catId !== null) {
+const referenceResult = await pool.query(
+`SELECT id, latitude, longitude FROM cat_profiles WHERE id = $1`,
+[catId]
+);
+if (referenceResult.rows.length === 0) {
+return res.status(404).json({ message: "Reference cat not found" });
+}
+referenceCat = referenceResult.rows[0];
+}
+const result = await pool.query(
+`SELECT
+cp.*,
+COALESCE(
+json_agg(
+json_build_object(
+'id', cph.id,
+'photo_url', cph.photo_url
+)
+)
+FILTER (WHERE cph.id IS NOT NULL),
+'[]'
+) AS photos
+FROM cat_profiles cp
+LEFT JOIN cat_photos cph ON cp.id = cph.cat_id
+WHERE cp.adoption_intent = 'offer'
+AND ($1::integer IS NULL OR cp.id <> $1)
+AND (
+$2 = ''
+OR LOWER(COALESCE(cp.name, '')) LIKE LOWER('%' || $2 || '%')
+OR LOWER(COALESCE(cp.breed, '')) LIKE LOWER('%' || $2 || '%')
+OR LOWER(COALESCE(cp.bio, '')) LIKE LOWER('%' || $2 || '%')
+)
+GROUP BY cp.id
+ORDER BY cp.id DESC`,
+[catId, search]
+);
+const toRadians = (degrees) => degrees * (Math.PI / 180);
+const R = 6371;
+let cats = result.rows.map((cat) => {
+let distance_km = null;
+if (
+referenceCat &&
+referenceCat.latitude !== null &&
+referenceCat.longitude !== null &&
+cat.latitude !== null &&
+cat.longitude !== null
+) {
+const lat1 = toRadians(Number(referenceCat.latitude));
+const lat2 = toRadians(Number(cat.latitude));
+const deltaLat = toRadians(Number(cat.latitude) - Number(referenceCat.latitude));
+const deltaLon = toRadians(Number(cat.longitude) - Number(referenceCat.longitude));
+const a =
+Math.sin(deltaLat / 2) ** 2 +
+Math.cos(lat1) * Math.cos(lat2) * Math.sin(deltaLon / 2) ** 2;
+const c = Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+distance_km = Number((R * c).toFixed(2));
+}
+return { ...cat, distance_km };
+});
+if (maxDistance !== null) {
+cats = cats.filter((cat) => cat.distance_km !== null && cat.distance_km <= maxDistance);
+}
+cats.sort((a, b) => {
+if (a.distance_km === null) return 1;
+if (b.distance_km === null) return -1;
+return a.distance_km - b.distance_km;
+});
+res.json({
+message: "Adoption cats fetched successfully",
+reference_cat_id: catId,
+max_distance_km: maxDistance,
+search,
+total_cats: cats.length,
+cats
+});
+} catch (error) {
+console.error("Get adoption cats error:", error);
+res.status(500).json({ message: "Failed to fetch adoption cats", error: error.message });
+}
+});
+app.get("/api/adoptions/:catId", async (req, res) => {
+try {
+const catId = Number(req.params.catId);
+if (!Number.isInteger(catId) || catId <= 0) {
+return res.status(400).json({ message: "Invalid cat ID" });
+}
+const result = await pool.query(
+`SELECT
+cp.*,
+COALESCE(
+json_agg(
+json_build_object(
+'id', cph.id,
+'photo_url', cph.photo_url
+)
+)
+FILTER (WHERE cph.id IS NOT NULL),
+'[]'
+) AS photos
+FROM cat_profiles cp
+LEFT JOIN cat_photos cph ON cp.id = cph.cat_id
+WHERE cp.id = $1 AND cp.adoption_intent = 'offer'
+GROUP BY cp.id`,
+[catId]
+);
+if (result.rows.length === 0) {
+return res.status(404).json({ message: "Adoption listing not found" });
+}
+res.json({ message: "Adoption listing fetched successfully", cat: result.rows[0] });
+} catch (error) {
+console.error("Get adoption listing error:", error);
+res.status(500).json({ message: "Failed to fetch adoption listing", error: error.message });
+}
+});
+app.put("/api/cats/:catId/adoption-settings", async (req, res) => {
+try {
+const catId = Number(req.params.catId);
+const adoptionIntent = typeof req.body?.adoption_intent === "string"
+? req.body.adoption_intent.trim().toLowerCase()
+: "";
+if (!Number.isInteger(catId) || catId <= 0) {
+return res.status(400).json({ message: "Invalid cat ID" });
+}
+if (!["none", "adopt", "offer"].includes(adoptionIntent)) {
+return res.status(400).json({
+message: "adoption_intent must be none, adopt, or offer"
+});
+}
+const result = await pool.query(
+`UPDATE cat_profiles
+SET adoption_intent = $1
+WHERE id = $2
+RETURNING id, name, looking_for, adoption_intent`,
+[adoptionIntent, catId]
+);
+if (result.rows.length === 0) {
+return res.status(404).json({ message: "Cat not found" });
+}
+res.json({ message: "Adoption settings updated successfully", cat: result.rows[0] });
+} catch (error) {
+console.error("Adoption settings error:", error);
+res.status(500).json({ message: "Failed to update adoption settings", error: error.message });
+}
+});
+app.post("/api/adoptions/:catId/requests", async (req, res) => {
+try {
+const catId = Number(req.params.catId);
+const adopterCatId = Number(req.body?.adopter_cat_id);
+const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
+if (!Number.isInteger(catId) || catId <= 0 || !Number.isInteger(adopterCatId) || adopterCatId <= 0) {
+return res.status(400).json({ message: "Valid cat ID and adopter cat ID are required" });
+}
+if (catId === adopterCatId) {
+return res.status(400).json({ message: "A cat cannot submit an adoption request to itself" });
+}
+if (message.length > 1000) {
+return res.status(400).json({ message: "Adoption message is too long (maximum 1000 characters)" });
+}
+const listing = await pool.query(
+`SELECT id, name, adoption_intent FROM cat_profiles WHERE id = $1`,
+[catId]
+);
+if (listing.rows.length === 0) {
+return res.status(404).json({ message: "Adoption listing not found" });
+}
+if (listing.rows[0].adoption_intent !== "offer") {
+return res.status(400).json({ message: "This cat is not currently available for adoption" });
+}
+const adopter = await pool.query(
+`SELECT id, name, adoption_intent FROM cat_profiles WHERE id = $1`,
+[adopterCatId]
+);
+if (adopter.rows.length === 0) {
+return res.status(404).json({ message: "Adopter cat not found" });
+}
+const existing = await pool.query(
+`SELECT id, status FROM adoption_requests
+WHERE cat_id = $1 AND adopter_cat_id = $2`,
+[catId, adopterCatId]
+);
+if (existing.rows.length > 0 && existing.rows[0].status === "pending") {
+return res.status(409).json({ message: "Adoption request is already pending", request: existing.rows[0] });
+}
+const requestResult = await pool.query(
+`INSERT INTO adoption_requests
+(cat_id, adopter_cat_id, message, status, created_at, updated_at)
+VALUES ($1, $2, $3, 'pending', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+ON CONFLICT (cat_id, adopter_cat_id)
+DO UPDATE SET
+message = EXCLUDED.message,
+status = 'pending',
+updated_at = CURRENT_TIMESTAMP
+RETURNING *`,
+[catId, adopterCatId, message || null]
+);
+await createNotification({
+catId,
+type: "adoption_request",
+title: "New Adoption Request",
+message: `${adopter.rows[0].name || "Someone"} wants to adopt ${listing.rows[0].name || "your cat"}.`,
+relatedCatId: adopterCatId
+});
+res.status(201).json({
+message: "Adoption request sent successfully",
+request: requestResult.rows[0]
+});
+} catch (error) {
+console.error("Create adoption request error:", error);
+res.status(500).json({ message: "Failed to send adoption request", error: error.message });
+}
+});
+app.get("/api/cats/:catId/adoption-requests", async (req, res) => {
+try {
+const catId = Number(req.params.catId);
+if (!Number.isInteger(catId) || catId <= 0) {
+return res.status(400).json({ message: "Invalid cat ID" });
+}
+const result = await pool.query(
+`SELECT
+ar.id,
+ar.cat_id,
+ar.adopter_cat_id,
+ar.message,
+ar.status,
+ar.created_at,
+ar.updated_at,
+ac.name AS adopter_cat_name,
+ac.age AS adopter_cat_age,
+ac.breed AS adopter_cat_breed,
+ac.gender AS adopter_cat_gender,
+ac.bio AS adopter_cat_bio,
+(
+SELECT cph.photo_url
+FROM cat_photos cph
+WHERE cph.cat_id = ac.id
+ORDER BY cph.id ASC
+LIMIT 1
+) AS adopter_cat_photo
+FROM adoption_requests ar
+JOIN cat_profiles ac ON ac.id = ar.adopter_cat_id
+WHERE ar.cat_id = $1
+ORDER BY ar.created_at DESC, ar.id DESC`,
+[catId]
+);
+res.json({
+message: "Adoption requests fetched successfully",
+cat_id: catId,
+total_requests: result.rows.length,
+requests: result.rows
+});
+} catch (error) {
+console.error("Get adoption requests error:", error);
+res.status(500).json({ message: "Failed to fetch adoption requests", error: error.message });
+}
+});
+app.get("/api/cats/:catId/adoption-requests/sent", async (req, res) => {
+try {
+const catId = Number(req.params.catId);
+if (!Number.isInteger(catId) || catId <= 0) {
+return res.status(400).json({ message: "Invalid cat ID" });
+}
+const result = await pool.query(
+`SELECT
+ar.id,
+ar.cat_id,
+ar.adopter_cat_id,
+ar.message,
+ar.status,
+ar.created_at,
+ar.updated_at,
+cp.name AS cat_name,
+cp.age AS cat_age,
+cp.breed AS cat_breed,
+cp.gender AS cat_gender,
+cp.bio AS cat_bio,
+(
+SELECT cph.photo_url
+FROM cat_photos cph
+WHERE cph.cat_id = cp.id
+ORDER BY cph.id ASC
+LIMIT 1
+) AS cat_photo
+FROM adoption_requests ar
+JOIN cat_profiles cp ON cp.id = ar.cat_id
+WHERE ar.adopter_cat_id = $1
+ORDER BY ar.created_at DESC, ar.id DESC`,
+[catId]
+);
+res.json({
+message: "Sent adoption requests fetched successfully",
+cat_id: catId,
+total_requests: result.rows.length,
+requests: result.rows
+});
+} catch (error) {
+console.error("Get sent adoption requests error:", error);
+res.status(500).json({ message: "Failed to fetch sent adoption requests", error: error.message });
+}
+});
+app.patch("/api/adoption-requests/:requestId", async (req, res) => {
+try {
+const requestId = Number(req.params.requestId);
+const catId = Number(req.body?.cat_id);
+const status = typeof req.body?.status === "string" ? req.body.status.trim().toLowerCase() : "";
+if (!Number.isInteger(requestId) || requestId <= 0 || !Number.isInteger(catId) || catId <= 0) {
+return res.status(400).json({ message: "Valid request ID and cat ID are required" });
+}
+if (!["accepted", "rejected", "cancelled"].includes(status)) {
+return res.status(400).json({ message: "Invalid adoption request status" });
+}
+const requestResult = await pool.query(
+`SELECT ar.*, cp.name AS cat_name, cp.adoption_intent
+FROM adoption_requests ar
+JOIN cat_profiles cp ON cp.id = ar.cat_id
+WHERE ar.id = $1 AND ar.cat_id = $2`,
+[requestId, catId]
+);
+if (requestResult.rows.length === 0) {
+return res.status(404).json({ message: "Adoption request not found" });
+}
+const request = requestResult.rows[0];
+if (request.status !== "pending") {
+return res.status(400).json({ message: `Adoption request is already ${request.status}` });
+}
+const updated = await pool.query(
+`UPDATE adoption_requests
+SET status = $1, updated_at = CURRENT_TIMESTAMP
+WHERE id = $2
+RETURNING *`,
+[status, requestId]
+);
+const notificationMessage = status === "accepted"
+? `${request.cat_name || "The cat owner"} accepted your adoption request.`
+: status === "rejected"
+? `${request.cat_name || "The cat owner"} rejected your adoption request.`
+: "Your adoption request was cancelled.";
+await createNotification({
+catId: request.adopter_cat_id,
+type: `adoption_request_${status}`,
+title: `Adoption Request ${status.charAt(0).toUpperCase() + status.slice(1)}`,
+message: notificationMessage,
+relatedCatId: request.cat_id
+});
+res.json({
+message: `Adoption request ${status} successfully`,
+request: updated.rows[0]
+});
+} catch (error) {
+console.error("Update adoption request error:", error);
+res.status(500).json({ message: "Failed to update adoption request", error: error.message });
+}
+});
+// =====================================================
 // SERVER START
 // =====================================================
-Promise.all([ensureNotificationSchema(), ensurePresenceSchema()]).finally(() => {
+Promise.all([ensureNotificationSchema(), ensurePresenceSchema(), ensureCommunicationSchema()]).finally(() => {
 app.listen(PORT, "0.0.0.0", () => {
 console.log(`Server running on http://0.0.0.0:${PORT}`);
 });

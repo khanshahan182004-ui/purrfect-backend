@@ -3,8 +3,11 @@ const bcrypt = require("bcrypt");
 const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
+const crypto = require("crypto");
 const pool = require("./db");
+const { Resend } = require("resend");
 const app = express();
+const resend = new Resend(process.env.RESEND_API_KEY);
 const PORT = 5000;
 app.use(express.json({ limit: "2mb" }));
 const uploadsDir = path.join(__dirname, "uploads");
@@ -1976,6 +1979,239 @@ request: updated.rows[0]
 } catch (error) {
 console.error("Update adoption request error:", error);
 res.status(500).json({ message: "Failed to update adoption request", error: error.message });
+}
+});
+// =====================================================
+// FORGOT PASSWORD + OTP RESET
+// Uses the password_reset_otps table created manually in PostgreSQL.
+// =====================================================
+const RESET_OTP_EXPIRY_MINUTES = 10;
+const RESET_TOKEN_EXPIRY_MINUTES = 10;
+const RESET_MAX_ATTEMPTS = 5;
+function generateResetOtp() {
+const value = crypto.randomInt(100000, 1000000);
+return String(value);
+}
+function hashResetValue(value) {
+return crypto
+.createHash("sha256")
+.update(String(value))
+.digest("hex");
+}
+function isValidEmail(email) {
+return typeof email === "string" &&
+/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+}
+// SEND OTP
+app.post("/api/forgot-password", async (req, res) => {
+try {
+const email = typeof req.body?.email === "string"
+? req.body.email.trim().toLowerCase()
+: "";
+if (!isValidEmail(email)) {
+return res.status(400).json({
+message: "Please enter a valid email address"
+});
+}
+const userResult = await pool.query(
+"SELECT id, name, email FROM users WHERE LOWER(email) = $1",
+[email]
+);
+// Do not reveal whether an email is registered.
+if (userResult.rows.length === 0) {
+return res.json({
+message: "If an account exists for this email, a verification code has been sent."
+});
+}
+const user = userResult.rows[0];
+const otp = generateResetOtp();
+const otpHash = hashResetValue(otp);
+// Invalidate older unused reset records for this user.
+await pool.query(
+`UPDATE password_reset_otps
+SET used_at = CURRENT_TIMESTAMP
+WHERE user_id = $1
+AND used_at IS NULL
+AND reset_token_hash IS NULL`,
+[user.id]
+);
+await pool.query(
+`INSERT INTO password_reset_otps
+(user_id, email, otp_hash, expires_at, attempts)
+VALUES ($1, $2, $3, CURRENT_TIMESTAMP + ($4 * INTERVAL '1 minute'), 0)`,
+[user.id, user.email, otpHash, RESET_OTP_EXPIRY_MINUTES]
+);
+const fromEmail = process.env.RESEND_FROM_EMAIL || "onboarding@resend.dev";
+const { error: resendError } = await resend.emails.send({
+from: fromEmail,
+to: [user.email],
+subject: "PurrFect Password Reset Code",
+html: `
+<div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;">
+<h2>PurrFect Password Reset</h2>
+<p>Hello ${String(user.name || "there").replace(/[<>&"]/g, "")},</p>
+<p>Use this verification code to reset your PurrFect password:</p>
+<div style="font-size:32px;font-weight:700;letter-spacing:8px;margin:24px 0;">
+${otp}
+</div>
+<p>This code expires in ${RESET_OTP_EXPIRY_MINUTES} minutes.</p>
+<p>If you did not request a password reset, you can ignore this email.</p>
+</div>
+`
+});
+if (resendError) {
+console.error("Resend forgot-password error:", resendError);
+return res.status(500).json({
+message: "Unable to send verification email"
+});
+}
+res.json({
+message: "If an account exists for this email, a verification code has been sent."
+});
+} catch (error) {
+console.error("Forgot password error:", error);
+res.status(500).json({
+message: "Failed to start password reset"
+});
+}
+});
+// VERIFY OTP
+app.post("/api/verify-reset-otp", async (req, res) => {
+try {
+const email = typeof req.body?.email === "string"
+? req.body.email.trim().toLowerCase()
+: "";
+const otp = typeof req.body?.otp === "string"
+? req.body.otp.trim()
+: "";
+if (!isValidEmail(email) || !/^\d{6}$/.test(otp)) {
+return res.status(400).json({
+message: "Valid email and 6-digit OTP are required"
+});
+}
+const result = await pool.query(
+`SELECT *
+FROM password_reset_otps
+WHERE LOWER(email) = $1
+AND used_at IS NULL
+AND verified_at IS NULL
+AND expires_at > CURRENT_TIMESTAMP
+ORDER BY created_at DESC, id DESC
+LIMIT 1`,
+[email]
+);
+if (result.rows.length === 0) {
+return res.status(400).json({
+message: "Invalid or expired verification code"
+});
+}
+const resetRecord = result.rows[0];
+if (Number(resetRecord.attempts) >= RESET_MAX_ATTEMPTS) {
+return res.status(429).json({
+message: "Too many incorrect attempts. Please request a new code."
+});
+}
+const otpMatches = hashResetValue(otp) === resetRecord.otp_hash;
+if (!otpMatches) {
+await pool.query(
+`UPDATE password_reset_otps
+SET attempts = attempts + 1
+WHERE id = $1`,
+[resetRecord.id]
+);
+return res.status(400).json({
+message: "Invalid or expired verification code"
+});
+}
+const resetToken = crypto.randomBytes(32).toString("hex");
+const resetTokenHash = hashResetValue(resetToken);
+await pool.query(
+`UPDATE password_reset_otps
+SET verified_at = CURRENT_TIMESTAMP,
+reset_token_hash = $1,
+reset_token_expires_at = CURRENT_TIMESTAMP + ($2 * INTERVAL '1 minute')
+WHERE id = $3`,
+[resetTokenHash, RESET_TOKEN_EXPIRY_MINUTES, resetRecord.id]
+);
+res.json({
+message: "OTP verified successfully",
+reset_token: resetToken
+});
+} catch (error) {
+console.error("Verify reset OTP error:", error);
+res.status(500).json({
+message: "Failed to verify reset code"
+});
+}
+});
+// RESET PASSWORD
+app.post("/api/reset-password", async (req, res) => {
+try {
+const email = typeof req.body?.email === "string"
+? req.body.email.trim().toLowerCase()
+: "";
+const resetToken = typeof req.body?.reset_token === "string"
+? req.body.reset_token.trim()
+: "";
+const newPassword = typeof req.body?.new_password === "string"
+? req.body.new_password
+: "";
+if (!isValidEmail(email) || !resetToken || !newPassword) {
+return res.status(400).json({
+message: "Email, reset token and new password are required"
+});
+}
+if (newPassword.length < 8) {
+return res.status(400).json({
+message: "New password must be at least 8 characters"
+});
+}
+const resetTokenHash = hashResetValue(resetToken);
+const resetResult = await pool.query(
+`SELECT *
+FROM password_reset_otps
+WHERE LOWER(email) = $1
+AND reset_token_hash = $2
+AND verified_at IS NOT NULL
+AND used_at IS NULL
+AND reset_token_expires_at > CURRENT_TIMESTAMP
+ORDER BY created_at DESC, id DESC
+LIMIT 1`,
+[email, resetTokenHash]
+);
+if (resetResult.rows.length === 0) {
+return res.status(400).json({
+message: "Invalid or expired reset session"
+});
+}
+const resetRecord = resetResult.rows[0];
+const passwordHash = await bcrypt.hash(newPassword, 10);
+const userResult = await pool.query(
+`UPDATE users
+SET password_hash = $1
+WHERE id = $2
+RETURNING id, name, email`,
+[passwordHash, resetRecord.user_id]
+);
+if (userResult.rows.length === 0) {
+return res.status(404).json({
+message: "User account not found"
+});
+}
+await pool.query(
+`UPDATE password_reset_otps
+SET used_at = CURRENT_TIMESTAMP
+WHERE id = $1`,
+[resetRecord.id]
+);
+res.json({
+message: "Password reset successfully"
+});
+} catch (error) {
+console.error("Reset password error:", error);
+res.status(500).json({
+message: "Failed to reset password"
+});
 }
 });
 // =====================================================
